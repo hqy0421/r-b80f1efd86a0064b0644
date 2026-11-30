@@ -37,6 +37,7 @@ Resource routes use `/apis/typebridge.io/{version}/namespaces/{namespace}/widget
 - `GET .../widgets/{name}` reads through the requested version.
 - `PUT .../widgets/{name}` replaces an object and requires `metadata.resourceVersion` or `If-Match`.
 - `PATCH .../widgets/{name}?fieldManager=bob&force=true` performs server-side apply.
+- `POST /apis/typebridge.io/apply?fieldManager=controller&batchId=job-7` declares a related set of objects atomically (see below).
 - `DELETE .../widgets/{name}?resourceVersion=7` deletes with an optional precondition.
 - `GET /apis/typebridge.io/v1/watch/widgets?namespace=default&resourceVersion=0` resumes the persistent watch.
 - `GET /admin/registry` describes the active immutable snapshot; `PUT` publishes a higher revision.
@@ -56,6 +57,24 @@ Example create body:
 ```
 
 The corresponding v2 read exposes `spec.replicas`, `spec.container.image`, and `spec.network.exposure`. Fields that only one version understands are preserved rather than silently dropped.
+
+### Atomic declarative batches
+
+`POST /apis/typebridge.io/apply?fieldManager=controller&batchId=job-7` declares a group of related objects as one all-or-nothing change. Each item carries its own `apiVersion`, so a single batch can mix served versions:
+
+```json
+{
+  "items": [
+    {"apiVersion": "typebridge.io/v1", "kind": "Widget", "metadata": {"name": "alpha"}, "spec": {"size": 2, "image": "alpha:v1"}},
+    {"apiVersion": "typebridge.io/v2", "kind": "Widget", "metadata": {"name": "beta"}, "spec": {"replicas": 3, "container": {"image": "beta:v2"}}}
+  ]
+}
+```
+
+- The whole batch is interpreted against one registry revision, pinned when the batch starts; every item is projected into that snapshot's storage version.
+- If any item hits an ownership conflict (unless `force=true`), nothing is committed: no object, owner set, or event changes, and no batch record is written. A second item that would conflict rolls back the first.
+- Every event written by the batch carries `batchId`, so a watcher can associate the entire set of changes from one batch.
+- Retrying the same `batchId` with byte-identical content returns the originally committed result and writes nothing new. Reusing a `batchId` with different content is rejected with `Conflict`.
 
 ## Storage-version rollout
 

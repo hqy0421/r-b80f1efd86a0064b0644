@@ -21,6 +21,7 @@ RESOURCE_RE = re.compile(
     r"^/apis/typebridge\.io/(?P<version>v[^/]+)/namespaces/(?P<namespace>[^/]+)/widgets(?:/(?P<name>[^/]+))?$"
 )
 WATCH_RE = re.compile(r"^/apis/typebridge\.io/(?P<version>v[^/]+)/watch/widgets$")
+APPLY_RE = re.compile(r"^/apis/typebridge\.io/apply$")
 MIGRATION_RE = re.compile(r"^/admin/migrations(?:/(?P<run_id>[^/]+)(?:/(?P<action>run|pause|resume))?)?$")
 
 
@@ -88,6 +89,9 @@ class Router:
         migration_match = MIGRATION_RE.match(request.path)
         if migration_match:
             return self._migration(request, migration_match.groupdict())
+
+        if APPLY_RE.match(request.path) and request.method == "POST":
+            return self._apply_batch(request)
 
         watch_match = WATCH_RE.match(request.path)
         if watch_match and request.method == "GET":
@@ -162,6 +166,29 @@ class Router:
                 expected_resource_version=expected,
             ), {}
         raise TypeBridgeError("MethodNotAllowed", "method is not allowed for route", 405)
+
+    def _apply_batch(self, request: Request) -> tuple[int, Any, Mapping[str, str]]:
+        body = self._object_body(request)
+        items = body.get("items")
+        if not isinstance(items, list):
+            raise Invalid("batch body requires an items array")
+        manager = request.one("fieldManager")
+        if manager is None:
+            raw_manager = body.get("fieldManager")
+            if isinstance(raw_manager, str):
+                manager = raw_manager
+        if manager is None:
+            raise Invalid("fieldManager is required for apply")
+        result = self.service.apply_batch(
+            items,
+            field_manager=manager,
+            batch_id=request.one("batchId") or (
+                body.get("batchId") if isinstance(body.get("batchId"), str) else None
+            ),
+            namespace=request.one("namespace") or "default",
+            force=request.boolean("force", False),
+        )
+        return 200, result.as_dict(), {}
 
     def _migration(self, request: Request, route: Mapping[str, str | None]) -> tuple[int, Any, Mapping[str, str]]:
         run_id = route.get("run_id")

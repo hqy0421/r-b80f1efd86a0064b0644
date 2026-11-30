@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
+import uuid
 
 from .conversion import ConversionEngine
 from .errors import Conflict, Invalid, NotFound
@@ -13,9 +14,12 @@ from .model import (
     ResourceKey,
     ResourceRecord,
     deep_copy,
+    digest_json,
     resource_envelope,
     spec_hash,
     strip_server_fields,
+    validate_batch_id,
+    validate_manager,
 )
 from .ownership import OwnershipManager
 from .registry import Registry, RegistrySnapshot, default_registry_mapping
@@ -36,6 +40,26 @@ class MutationResult:
         if self.forced_from:
             body["_typebridge"]["forcedOwnershipFrom"] = list(self.forced_from)
         return body
+
+
+@dataclass(slots=True, frozen=True)
+class BatchApplyResult:
+    batch_id: str
+    registry_revision: int
+    items: tuple[dict[str, Any], ...]
+    replayed: bool = False
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "apiVersion": "typebridge.io/v1",
+            "kind": "WidgetApplyList",
+            "metadata": {
+                "batchId": self.batch_id,
+                "registryRevision": self.registry_revision,
+                "count": len(self.items),
+            },
+            "items": [deep_copy(item) for item in self.items],
+        }
 
 
 class TypeBridgeService:
@@ -234,61 +258,182 @@ class TypeBridgeService:
         if body_name != name:
             raise Invalid("body metadata.name does not match request path", bodyName=body_name, pathName=name)
         with self.database.transaction() as tx:
-            current = tx.get_resource(key)
-            current_canonical = None
-            current_owners: Sequence[OwnerEntry] = ()
-            if current is not None:
-                current_canonical, _ = self.converter.canonicalize(
-                    current.object, current.storage_version, self._snapshot_for_record(current)
-                )
-                current_owners = tx.list_owners(key)
-            decision = self.ownership.apply(
-                current_canonical=current_canonical,
-                desired_external=body,
-                owners=current_owners,
-                manager=field_manager,
-                api_version=api_version,
-                snapshot=snapshot,
+            return self._apply_in_tx(
+                tx,
+                snapshot,
+                api_version,
+                key,
+                body,
+                field_manager=field_manager,
                 force=force,
             )
-            storage_object, warnings = self.converter.project_canonical(
-                decision.object, snapshot.storage_version, snapshot
-            )
-            if current is None:
-                record = tx.insert_resource(
-                    key=key,
-                    storage_version=snapshot.storage_version,
-                    registry_revision=snapshot.revision,
-                    object=storage_object,
+
+    def apply_batch(
+        self,
+        items: Sequence[Mapping[str, Any]],
+        *,
+        field_manager: str,
+        batch_id: str | None = None,
+        namespace: str = "default",
+        force: bool = False,
+    ) -> BatchApplyResult:
+        """Declare a set of related objects as one all-or-nothing change.
+
+        Every object may name its own served API version, but the whole batch is
+        interpreted against the registry revision pinned here.  Ownership
+        conflicts abort the entire batch: no object, owner set, or event is
+        written.  All watch events carry the batch id so a watcher can correlate
+        the changes, and replaying the same batch id with identical content
+        returns the committed result without writing anything.
+        """
+        validate_manager(field_manager)
+        identifier = str(uuid.uuid4()) if batch_id is None else batch_id
+        validate_batch_id(identifier)
+        if not items:
+            raise Invalid("batch must contain at least one object")
+
+        prepared: list[tuple[str, ResourceKey, Mapping[str, Any]]] = []
+        seen_keys: set[ResourceKey] = set()
+        for item in items:
+            if not isinstance(item, Mapping):
+                raise Invalid("batch item must be an object")
+            api_version = self._item_version(item)
+            key = ResourceKey(self._item_namespace(item, namespace), self._body_name(item))
+            if key in seen_keys:
+                raise Invalid(
+                    "batch declares the same object more than once",
+                    namespace=key.namespace,
+                    name=key.name,
                 )
-                event_type = "ADDED"
-            else:
-                generation = current.generation + (
-                    1 if spec_hash(decision.object) != spec_hash(current_canonical or {}) else 0
+            seen_keys.add(key)
+            prepared.append((api_version, key, item))
+
+        # The canonical content hash decides idempotent identity.  It never
+        # depends on the active registry, so a replay is recognized even after
+        # a later registry publication.
+        content_hash = digest_json(
+            {
+                "items": [deep_copy(item) for item in items],
+                "fieldManager": field_manager,
+                "force": bool(force),
+                "namespace": namespace,
+            }
+        )
+
+        with self.database.transaction() as tx:
+            existing = tx.get_batch(identifier)
+            if existing is not None:
+                if existing["contentHash"] != content_hash:
+                    raise Conflict(
+                        "batch id was already used with different content",
+                        batchId=identifier,
+                    )
+                return BatchApplyResult(
+                    batch_id=identifier,
+                    registry_revision=int(existing["registryRevision"]),
+                    items=tuple(existing["response"]["items"]),
+                    replayed=True,
                 )
-                record = tx.update_resource(
-                    key=key,
-                    expected_resource_version=current.resource_version,
-                    storage_version=snapshot.storage_version,
-                    registry_revision=snapshot.revision,
-                    object=storage_object,
-                    generation=generation,
+
+            # Pin exactly one registry revision for the entire batch.
+            snapshot = self.registry.current()
+            for api_version, _key, _item in prepared:
+                snapshot.version(api_version, require_served=True)
+
+            rendered: list[dict[str, Any]] = []
+            for api_version, key, item in prepared:
+                result = self._apply_in_tx(
+                    tx,
+                    snapshot,
+                    api_version,
+                    key,
+                    item,
+                    field_manager=field_manager,
+                    force=force,
+                    batch_id=identifier,
                 )
-                event_type = "MODIFIED"
-            tx.replace_owners(key, decision.owners)
-            self._maybe_fault(tx, "after_resource_before_event")
-            tx.append_event(
-                resource_version=record.resource_version,
-                event_type=event_type,
-                key=key,
-                uid=record.uid,
-                storage_version=record.storage_version,
+                rendered.append(result.as_dict())
+            outcome = BatchApplyResult(
+                batch_id=identifier,
                 registry_revision=snapshot.revision,
-                object=record.object,
-                owners=decision.owners,
-                source="api-apply",
-                semantic_change=True,
+                items=tuple(rendered),
             )
+            tx.insert_batch(
+                batch_id=identifier,
+                content_hash=content_hash,
+                registry_revision=snapshot.revision,
+                response=outcome.as_dict(),
+            )
+        return outcome
+
+    def _apply_in_tx(
+        self,
+        tx: Transaction,
+        snapshot: RegistrySnapshot,
+        api_version: str,
+        key: ResourceKey,
+        body: Mapping[str, Any],
+        *,
+        field_manager: str,
+        force: bool,
+        batch_id: str | None = None,
+    ) -> MutationResult:
+        current = tx.get_resource(key)
+        current_canonical = None
+        current_owners: Sequence[OwnerEntry] = ()
+        if current is not None:
+            current_canonical, _ = self.converter.canonicalize(
+                current.object, current.storage_version, self._snapshot_for_record(current)
+            )
+            current_owners = tx.list_owners(key)
+        decision = self.ownership.apply(
+            current_canonical=current_canonical,
+            desired_external=body,
+            owners=current_owners,
+            manager=field_manager,
+            api_version=api_version,
+            snapshot=snapshot,
+            force=force,
+        )
+        storage_object, warnings = self.converter.project_canonical(
+            decision.object, snapshot.storage_version, snapshot
+        )
+        if current is None:
+            record = tx.insert_resource(
+                key=key,
+                storage_version=snapshot.storage_version,
+                registry_revision=snapshot.revision,
+                object=storage_object,
+            )
+            event_type = "ADDED"
+        else:
+            generation = current.generation + (
+                1 if spec_hash(decision.object) != spec_hash(current_canonical or {}) else 0
+            )
+            record = tx.update_resource(
+                key=key,
+                expected_resource_version=current.resource_version,
+                storage_version=snapshot.storage_version,
+                registry_revision=snapshot.revision,
+                object=storage_object,
+                generation=generation,
+            )
+            event_type = "MODIFIED"
+        tx.replace_owners(key, decision.owners)
+        self._maybe_fault(tx, "after_resource_before_event")
+        tx.append_event(
+            resource_version=record.resource_version,
+            event_type=event_type,
+            key=key,
+            uid=record.uid,
+            storage_version=record.storage_version,
+            registry_revision=snapshot.revision,
+            object=record.object,
+            owners=decision.owners,
+            source="api-apply",
+            semantic_change=True,
+            batch_id=batch_id,
+        )
         conversion = {
             "sourceVersion": api_version,
             "targetVersion": snapshot.storage_version,
@@ -435,6 +580,25 @@ class TypeBridgeService:
         if not isinstance(metadata, Mapping) or not isinstance(metadata.get("name"), str):
             raise Invalid("metadata.name is required")
         return str(metadata["name"])
+
+    @staticmethod
+    def _item_version(item: Mapping[str, Any]) -> str:
+        raw = item.get("apiVersion")
+        if not isinstance(raw, str) or not raw:
+            raise Invalid("batch item requires apiVersion")
+        if "/" in raw:
+            group, _, version = raw.partition("/")
+            if group != "typebridge.io":
+                raise Invalid("batch item apiVersion group is not served", apiVersion=raw)
+            raw = version
+        return raw
+
+    @staticmethod
+    def _item_namespace(item: Mapping[str, Any], default: str) -> str:
+        metadata = item.get("metadata")
+        if isinstance(metadata, Mapping) and metadata.get("namespace") is not None:
+            return str(metadata["namespace"])
+        return default
 
     @staticmethod
     def _maybe_fault(tx: Transaction, name: str) -> None:

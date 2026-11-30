@@ -20,6 +20,7 @@ from .errors import Invalid
 
 NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$")
 MANAGER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$")
+BATCH_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$")
 VERSION_RE = re.compile(r"^v[1-9][0-9]*(?:(?:alpha|beta)[1-9][0-9]*)?$")
 
 
@@ -152,6 +153,12 @@ def validate_manager(value: str) -> str:
     return value
 
 
+def validate_batch_id(value: str) -> str:
+    if not isinstance(value, str) or not BATCH_ID_RE.fullmatch(value):
+        raise Invalid("invalid batch id", batchId=value)
+    return value
+
+
 @dataclass(slots=True, frozen=True)
 class ResourceKey:
     namespace: str
@@ -249,6 +256,7 @@ class WatchEvent:
     source: str
     semantic_change: bool
     created_at: str
+    batch_id: str | None = None
 
     def __post_init__(self) -> None:
         if self.event_type not in {"ADDED", "MODIFIED", "DELETED", "BOOKMARK", "MIGRATED"}:

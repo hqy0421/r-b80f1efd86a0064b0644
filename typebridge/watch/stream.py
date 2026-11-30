@@ -121,6 +121,7 @@ class WatchProjector:
             "source": event.source,
             "semanticChange": event.semantic_change,
             "eventTime": event.created_at,
+            **({"batchId": event.batch_id} if event.batch_id is not None else {}),
         }
 
     def compact(self, through_resource_version: int) -> dict[str, Any]:

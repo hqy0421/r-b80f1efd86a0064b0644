@@ -90,9 +90,17 @@ CREATE TABLE IF NOT EXISTS events (
     owners_json TEXT NOT NULL,
     source TEXT NOT NULL,
     semantic_change INTEGER NOT NULL CHECK(semantic_change IN (0, 1)),
+    batch_id TEXT,
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS events_cursor_idx ON events(resource_version);
+CREATE TABLE IF NOT EXISTS batches (
+    batch_id TEXT PRIMARY KEY,
+    content_hash TEXT NOT NULL,
+    registry_revision INTEGER NOT NULL,
+    response_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS watch_state (
     singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
     compacted_through INTEGER NOT NULL DEFAULT 0 CHECK(compacted_through >= 0)
@@ -153,6 +161,7 @@ class Database:
             connection = self.connect()
             try:
                 connection.executescript(DDL)
+                self._ensure_columns(connection)
                 connection.execute(
                     "INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', ?)",
                     (str(SCHEMA_VERSION),),
@@ -164,6 +173,13 @@ class Database:
                     raise Internal("unsupported database schema version", found=version, expected=SCHEMA_VERSION)
             finally:
                 connection.close()
+
+    @staticmethod
+    def _ensure_columns(connection: sqlite3.Connection) -> None:
+        """Bring forward databases created before batch correlation existed."""
+        columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(events)").fetchall()}
+        if "batch_id" not in columns:
+            connection.execute("ALTER TABLE events ADD COLUMN batch_id TEXT")
 
     @contextmanager
     def transaction(self, *, immediate: bool = True) -> Iterator["Transaction"]:
@@ -403,13 +419,14 @@ class Transaction:
         owners: Sequence[OwnerEntry],
         source: str,
         semantic_change: bool,
+        batch_id: str | None = None,
     ) -> WatchEvent:
         owners_json = canonical_json([owner.as_dict() for owner in owners])
         cursor = self.connection.execute(
             """INSERT INTO events(
                 resource_version,event_type,namespace,name,uid,storage_version,
-                registry_revision,object_json,owners_json,source,semantic_change,created_at
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                registry_revision,object_json,owners_json,source,semantic_change,batch_id,created_at
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 resource_version,
                 event_type,
@@ -422,6 +439,7 @@ class Transaction:
                 owners_json,
                 source,
                 1 if semantic_change else 0,
+                batch_id,
                 utcnow(),
             ),
         )
@@ -582,6 +600,38 @@ class Transaction:
             for row in rows
         ]
 
+    def get_batch(self, batch_id: str) -> dict[str, Any] | None:
+        row = self.connection.execute(
+            "SELECT * FROM batches WHERE batch_id=?",
+            (batch_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "batchId": str(row["batch_id"]),
+            "contentHash": str(row["content_hash"]),
+            "registryRevision": int(row["registry_revision"]),
+            "response": json.loads(row["response_json"]),
+            "createdAt": str(row["created_at"]),
+        }
+
+    def insert_batch(
+        self,
+        *,
+        batch_id: str,
+        content_hash: str,
+        registry_revision: int,
+        response: Mapping[str, Any],
+    ) -> None:
+        try:
+            self.connection.execute(
+                """INSERT INTO batches(batch_id,content_hash,registry_revision,response_json,created_at)
+                   VALUES(?,?,?,?,?)""",
+                (batch_id, content_hash, registry_revision, canonical_json(response), utcnow()),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise Conflict("batch id was already used", batchId=batch_id) from exc
+
     def set_fault(self, name: str, remaining: int, payload: Mapping[str, Any] | None = None) -> None:
         self.connection.execute(
             """INSERT INTO fault_controls(name,remaining,payload_json,updated_at) VALUES(?,?,?,?)
@@ -643,4 +693,5 @@ class Transaction:
             source=str(row["source"]),
             semantic_change=bool(row["semantic_change"]),
             created_at=str(row["created_at"]),
+            batch_id=None if row["batch_id"] is None else str(row["batch_id"]),
         )
